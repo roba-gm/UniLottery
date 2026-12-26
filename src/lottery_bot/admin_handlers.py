@@ -35,11 +35,12 @@ from lottery_bot.validators import (
     ValidationError,
     parse_prize_tiers,
     parse_ticket_ids,
-    validate_address,
+    validate_account_number,
+    validate_base_in,
     validate_full_name,
-    validate_phone,
     validate_positive_int,
     validate_positive_price,
+    validate_telegram_username,
 )
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ logger = logging.getLogger(__name__)
 ) = range(8)
 
 # Manual Offline Booking states
-MANUAL_TICKETS, MANUAL_NAME, MANUAL_PHONE, MANUAL_ADDRESS = range(10, 14)
+MANUAL_TICKETS, MANUAL_NAME, MANUAL_BASE_IN, MANUAL_ACCOUNT, MANUAL_USERNAME = range(10, 15)
 
 # Reject Reason state
 REJECT_REASON_INPUT = 20
@@ -184,12 +185,19 @@ async def admin_callback_router(
             if not req_lottery:
                 continue
             caption = format_request_for_admin(req, req_lottery, settings.currency_symbol)
-            await context.bot.send_photo(
-                chat_id=settings.admin_user_id,
-                photo=req.screenshot_file_id,
-                caption=caption,
-                reply_markup=build_request_review_keyboard(req.request_id),
-            )
+            if req.screenshot_file_id:
+                await context.bot.send_photo(
+                    chat_id=settings.admin_user_id,
+                    photo=req.screenshot_file_id,
+                    caption=caption,
+                    reply_markup=build_request_review_keyboard(req.request_id),
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=settings.admin_user_id,
+                    text=caption,
+                    reply_markup=build_request_review_keyboard(req.request_id),
+                )
         return
 
     if parts[1] == "approve":
@@ -206,7 +214,19 @@ async def admin_callback_router(
         status_note = f"\n\n✅ APPROVED — Assigned: {tickets_str}"
         if lottery.status == LotteryStatus.SOLD_OUT:
             status_note += "\n🎉 ALL TICKETS SOLD OUT!"
-        await _edit_query_text_or_caption(query, base_caption + status_note)
+        summary_text = base_caption + status_note
+
+        # Payment screenshot is no longer used once approved: remove the photo message and show text summary
+        replaced_photo = False
+        if query.message and getattr(query.message, "photo", None):
+            try:
+                await query.message.delete()
+                await query.message.reply_text(summary_text)
+                replaced_photo = True
+            except Exception:
+                replaced_photo = False
+        if not replaced_photo:
+            await _edit_query_text_or_caption(query, summary_text)
 
         # Notify buyer with official confirmation
         try:
@@ -343,7 +363,7 @@ async def admin_callback_router(
 
         winners = json.loads(audit.winner_summary_json)
         winner_lines = "\n".join(
-            f"• {w['rank']}: #{w['ticket_id']} ({w.get('buyer_name') or 'N/A'})"
+            f"• {w['rank']}: #{w['ticket_id']} ({w.get('buyer_name') or 'N/A'}, {w.get('base_in') or 'N/A'})"
             for w in winners
         )
         await query.answer("Cleanup complete!")
@@ -811,37 +831,62 @@ async def manual_receive_name(
         return MANUAL_NAME
 
     context.user_data["manual_book"]["buyer_name"] = name
-    await update.message.reply_text("Enter Offline Buyer's Phone Number:")
-    return MANUAL_PHONE
+    await update.message.reply_text("Enter Offline Buyer's Base in (e.g., AASTU):")
+    return MANUAL_BASE_IN
 
 
-async def manual_receive_phone(
+async def manual_receive_base_in(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
     if not update.message or not update.message.text:
-        return MANUAL_PHONE
+        return MANUAL_BASE_IN
     try:
-        phone = validate_phone(update.message.text)
+        base_in = validate_base_in(update.message.text)
     except ValidationError as exc:
-        await update.message.reply_text(f"⚠️ {exc} Re-enter Phone Number:")
-        return MANUAL_PHONE
+        await update.message.reply_text(f"⚠️ {exc} Re-enter Base in (e.g., AASTU):")
+        return MANUAL_BASE_IN
 
-    context.user_data["manual_book"]["phone"] = phone
-    await update.message.reply_text("Enter Offline Buyer's Residential Address:")
-    return MANUAL_ADDRESS
+    context.user_data["manual_book"]["base_in"] = base_in
+    await update.message.reply_text(
+        "Enter Offline Buyer's Account of Payment (or send /skip for cash):"
+    )
+    return MANUAL_ACCOUNT
 
 
-async def manual_receive_address(
+async def manual_receive_account(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
     if not update.message or not update.message.text:
-        return MANUAL_ADDRESS
+        return MANUAL_ACCOUNT
     try:
-        address = validate_address(update.message.text)
+        account_number = validate_account_number(update.message.text)
     except ValidationError as exc:
-        await update.message.reply_text(f"⚠️ {exc} Re-enter Address:")
-        return MANUAL_ADDRESS
+        await update.message.reply_text(f"⚠️ {exc} Re-enter Account of Payment (or /skip):")
+        return MANUAL_ACCOUNT
 
+    context.user_data["manual_book"]["account_number"] = account_number
+    await update.message.reply_text(
+        "Enter Offline Buyer's Telegram Username (e.g., @username), or send /skip:"
+    )
+    return MANUAL_USERNAME
+
+
+async def manual_skip_account(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    context.user_data["manual_book"]["account_number"] = None
+    if update.message:
+        await update.message.reply_text(
+            "Enter Offline Buyer's Telegram Username (e.g., @username), or send /skip:"
+        )
+    return MANUAL_USERNAME
+
+
+async def _finalize_manual_book(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    telegram_username: str | None,
+) -> int:
     db, _ = _deps(context)
     data = context.user_data.pop("manual_book")
     try:
@@ -849,22 +894,52 @@ async def manual_receive_address(
             lottery_id=data["lottery_id"],
             ticket_ids=data["ticket_ids"],
             buyer_name=data["buyer_name"],
-            phone=data["phone"],
-            address=address,
+            base_in=data["base_in"],
+            account_number=data.get("account_number"),
+            telegram_username=telegram_username,
         )
     except StateError as exc:
-        await update.message.reply_text(f"❌ Booking failed: {exc}")
+        if update.message:
+            await update.message.reply_text(f"❌ Booking failed: {exc}")
         return ConversationHandler.END
 
     ids_str = ", ".join(f"#{t.ticket_id}" for t in booked)
-    sold_out_note = "\n🎉 All tickets are now SOLD OUT!" if lottery.status == LotteryStatus.SOLD_OUT else ""
-    await update.message.reply_text(
-        f"✅ Offline Booking Confirmed\n"
-        f"Tickets: {ids_str}\n"
-        f"Buyer: {data['buyer_name']} ({data['phone']})\n"
-        f"Source: ADMIN{sold_out_note}"
+    sold_out_note = (
+        "\n🎉 All tickets are now SOLD OUT!"
+        if lottery.status == LotteryStatus.SOLD_OUT
+        else ""
     )
+    username_note = f" (@{telegram_username})" if telegram_username else ""
+    if update.message:
+        await update.message.reply_text(
+            f"✅ Offline Booking Confirmed\n"
+            f"Tickets: {ids_str}\n"
+            f"Buyer: {data['buyer_name']} — {data['base_in']}{username_note}\n"
+            f"Source: ADMIN{sold_out_note}"
+        )
     return ConversationHandler.END
+
+
+async def manual_receive_username(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    if not update.message or not update.message.text:
+        return MANUAL_USERNAME
+    try:
+        username = validate_telegram_username(update.message.text)
+    except ValidationError as exc:
+        await update.message.reply_text(
+            f"⚠️ {exc} Re-enter Telegram Username (or /skip):"
+        )
+        return MANUAL_USERNAME
+
+    return await _finalize_manual_book(update, context, username)
+
+
+async def manual_skip_username(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    return await _finalize_manual_book(update, context, None)
 
 
 # ----------------------------------------------------------------------
@@ -1030,9 +1105,10 @@ async def draw_enter_ticket(
         return DRAW_ENTER_TICKET
 
     prizes = db.get_prize_tiers(lottery_id)
+    username_note = f", @{ticket.telegram_username}" if ticket.telegram_username else ""
     await update.message.reply_text(
         f"✅ Assigned {prize.rank} ({prize.description}) -> Ticket #{ticket.ticket_id} "
-        f"({ticket.buyer_name or 'Unknown'}, {ticket.phone or 'N/A'}).\n\n"
+        f"({ticket.buyer_name or 'Unknown'}, {ticket.base_in or 'N/A'}{username_note}).\n\n"
         f"Pick another prize tier or return to Admin:",
         reply_markup=build_prize_selection_keyboard(prizes),
     )
@@ -1108,11 +1184,16 @@ def build_admin_conversation_handlers() -> list[ConversationHandler]:
             MANUAL_NAME: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, manual_receive_name)
             ],
-            MANUAL_PHONE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, manual_receive_phone)
+            MANUAL_BASE_IN: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, manual_receive_base_in)
             ],
-            MANUAL_ADDRESS: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, manual_receive_address)
+            MANUAL_ACCOUNT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, manual_receive_account),
+                CommandHandler("skip", manual_skip_account),
+            ],
+            MANUAL_USERNAME: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, manual_receive_username),
+                CommandHandler("skip", manual_skip_username),
             ],
         },
         fallbacks=[CommandHandler("cancel", cancel_admin_flow)],
