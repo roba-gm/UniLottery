@@ -14,10 +14,12 @@ from lottery_bot.validators import (  # noqa: E402
     parse_ticket_ids,
     validate_account_number,
     validate_address,
+    validate_base_in,
     validate_full_name,
     validate_phone,
     validate_positive_int,
     validate_positive_price,
+    validate_telegram_username,
 )
 
 
@@ -28,6 +30,21 @@ class ValidatorTests(unittest.TestCase):
             validate_full_name("/start")
         with self.assertRaises(ValidationError):
             validate_full_name("12345")
+
+    def test_validate_base_in(self) -> None:
+        self.assertEqual(validate_base_in("  AASTU  "), "AASTU")
+        with self.assertRaises(ValidationError):
+            validate_base_in("/start")
+        with self.assertRaises(ValidationError):
+            validate_base_in("A")
+
+    def test_validate_telegram_username(self) -> None:
+        self.assertEqual(validate_telegram_username("@abebe_1"), "abebe_1")
+        self.assertEqual(validate_telegram_username("abebe_1"), "abebe_1")
+        with self.assertRaises(ValidationError):
+            validate_telegram_username("12345")
+        with self.assertRaises(ValidationError):
+            validate_telegram_username("a b")
 
     def test_validate_address(self) -> None:
         self.assertEqual(validate_address("123 Main Street"), "123 Main Street")
