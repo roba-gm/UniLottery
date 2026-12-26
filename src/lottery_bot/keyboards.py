@@ -9,8 +9,9 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from lottery_bot.formatting import format_money
 from lottery_bot.models import LotteryStatus, PrizeTier, Ticket, TicketStatus
 
-PAGE_SIZE = 25
+PAGE_SIZE = 100
 GRID_COLS = 5
+RANGE_COLS = 4
 
 
 def build_buyer_home_keyboard(*, has_open_lottery: bool) -> InlineKeyboardMarkup:
@@ -34,10 +35,8 @@ def build_ticket_grid_keyboard(
     tickets: list[Ticket],
     selected_ids: set[int],
     page: int,
-    ticket_price: float,
-    currency: str,
 ) -> tuple[InlineKeyboardMarkup, int, int]:
-    """Build a paginated 5x5 ticket selection grid.
+    """Build a 5x20 ticket selection grid (up to 100 buttons, Telegram's max per message).
 
     Returns `(markup, clamped_page, total_pages)`.
     """
@@ -74,25 +73,56 @@ def build_ticket_grid_keyboard(
     if current_row:
         rows.append(current_row)
 
-    # Pagination row
-    nav_row: list[InlineKeyboardButton] = []
-    if clamped_page > 0:
-        nav_row.append(
-            InlineKeyboardButton("⬅️ Prev", callback_data=f"buyer:browse:{clamped_page - 1}")
-        )
-    nav_row.append(
-        InlineKeyboardButton(
-            f"Page {clamped_page + 1}/{total_pages}",
-            callback_data=f"buyer:browse:{clamped_page}",
-        )
-    )
-    if clamped_page < total_pages - 1:
-        nav_row.append(
-            InlineKeyboardButton("Next ➡️", callback_data=f"buyer:browse:{clamped_page + 1}")
-        )
-    rows.append(nav_row)
+    return InlineKeyboardMarkup(rows), clamped_page, total_pages
 
-    # Checkout / clear actions
+
+def build_ticket_controls_keyboard(
+    *,
+    total_tickets: int,
+    selected_ids: set[int],
+    page: int,
+    ticket_price: float,
+    currency: str,
+) -> tuple[InlineKeyboardMarkup, int, int]:
+    """Build the 100-ticket log range selector, pagination, and checkout controls."""
+    total_pages = max(1, math.ceil(total_tickets / PAGE_SIZE))
+    clamped_page = max(0, min(page, total_pages - 1))
+
+    rows: list[list[InlineKeyboardButton]] = []
+
+    # 100-ticket log range buttons (e.g., 1-100, 101-200, ..., 901-1000)
+    if total_pages > 1:
+        range_row: list[InlineKeyboardButton] = []
+        for p in range(total_pages):
+            r_start = p * PAGE_SIZE + 1
+            r_end = min((p + 1) * PAGE_SIZE, total_tickets)
+            label = f"📍{r_start}-{r_end}" if p == clamped_page else f"{r_start}-{r_end}"
+            range_row.append(InlineKeyboardButton(label, callback_data=f"buyer:browse:{p}"))
+            if len(range_row) == RANGE_COLS:
+                rows.append(range_row)
+                range_row = []
+        if range_row:
+            rows.append(range_row)
+
+        nav_row: list[InlineKeyboardButton] = []
+        if clamped_page > 0:
+            nav_row.append(
+                InlineKeyboardButton("⬅️ Prev 100", callback_data=f"buyer:browse:{clamped_page - 1}")
+            )
+        r_start = clamped_page * PAGE_SIZE + 1
+        r_end = min((clamped_page + 1) * PAGE_SIZE, total_tickets)
+        nav_row.append(
+            InlineKeyboardButton(
+                f"{r_start}-{r_end} ({clamped_page + 1}/{total_pages})",
+                callback_data=f"buyer:browse:{clamped_page}",
+            )
+        )
+        if clamped_page < total_pages - 1:
+            nav_row.append(
+                InlineKeyboardButton("Next 100 ➡️", callback_data=f"buyer:browse:{clamped_page + 1}")
+            )
+        rows.append(nav_row)
+
     if selected_ids:
         total_due = format_money(len(selected_ids) * ticket_price, currency)
         rows.append(
@@ -107,7 +137,12 @@ def build_ticket_grid_keyboard(
             ]
         )
 
-    rows.append([InlineKeyboardButton("🏠 Back to Overview", callback_data="buyer:home")])
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"buyer:browse:{clamped_page}"),
+            InlineKeyboardButton("🏠 Back to Overview", callback_data="buyer:home"),
+        ]
+    )
     return InlineKeyboardMarkup(rows), clamped_page, total_pages
 
 
