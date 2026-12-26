@@ -12,6 +12,7 @@ class ValidationError(ValueError):
 _PHONE_STRIP_RE = re.compile(r"[\s\-().]+")
 _PHONE_VALID_RE = re.compile(r"^\+?\d{7,15}$")
 _ACCOUNT_VALID_RE = re.compile(r"^[A-Za-z0-9\s\-_./:+]{3,64}$")
+_USERNAME_VALID_RE = re.compile(r"^[A-Za-z0-9_]{3,32}$")
 
 
 def validate_full_name(raw: str) -> str:
@@ -24,6 +25,30 @@ def validate_full_name(raw: str) -> str:
     letter_count = sum(1 for ch in value if ch.isalpha())
     if letter_count < 2:
         raise ValidationError("Full name must contain at least 2 letters.")
+    return value
+
+
+def validate_base_in(raw: str) -> str:
+    """Validate buyer base/campus location (e.g., AASTU)."""
+    value = " ".join(raw.strip().split())
+    if not value or value.startswith("/"):
+        raise ValidationError("Please enter where you are based (e.g., AASTU).")
+    if len(value) < 2 or len(value) > 100:
+        raise ValidationError("Base location must be between 2 and 100 characters.")
+    return value
+
+
+def validate_telegram_username(raw: str) -> str:
+    """Validate and normalize a Telegram username (without leading @)."""
+    value = raw.strip()
+    if not value or value.startswith("/"):
+        raise ValidationError("Please enter a valid Telegram username (e.g., @username).")
+    if value.startswith("@"):
+        value = value[1:]
+    if not _USERNAME_VALID_RE.match(value) or not any(ch.isalpha() for ch in value):
+        raise ValidationError(
+            "Telegram username must be 3 to 32 characters (letters, digits, or underscores, e.g., @username)."
+        )
     return value
 
 
