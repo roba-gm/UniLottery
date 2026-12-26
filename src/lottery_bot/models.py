@@ -68,8 +68,9 @@ class Ticket:
     lottery_id: int
     status: TicketStatus
     buyer_name: str | None
-    phone: str | None
-    address: str | None
+    base_in: str | None
+    account_number: str | None
+    telegram_username: str | None
     telegram_user_id: int | None
     booking_source: BookingSource | None
     request_id: int | None
@@ -84,10 +85,9 @@ class TicketRequest:
     telegram_username: str | None
     requested_ticket_ids: list[int]
     full_name: str
-    address: str
-    phone: str
+    base_in: str
     account_number: str
-    screenshot_file_id: str
+    screenshot_file_id: str | None
     expected_amount: float
     status: RequestStatus
     reject_reason: str | None
