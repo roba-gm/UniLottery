@@ -115,10 +115,9 @@ class LotteryDatabase:
                     telegram_username TEXT,
                     requested_ticket_ids TEXT NOT NULL,
                     full_name TEXT NOT NULL,
-                    address TEXT NOT NULL,
-                    phone TEXT NOT NULL,
+                    base_in TEXT NOT NULL,
                     account_number TEXT NOT NULL,
-                    screenshot_file_id TEXT NOT NULL,
+                    screenshot_file_id TEXT,
                     expected_amount REAL NOT NULL,
                     status TEXT NOT NULL,
                     reject_reason TEXT,
@@ -130,8 +129,9 @@ class LotteryDatabase:
                     ticket_id INTEGER NOT NULL,
                     status TEXT NOT NULL,
                     buyer_name TEXT,
-                    phone TEXT,
-                    address TEXT,
+                    base_in TEXT,
+                    account_number TEXT,
+                    telegram_username TEXT,
                     telegram_user_id INTEGER,
                     booking_source TEXT,
                     request_id INTEGER REFERENCES ticket_requests(request_id) ON DELETE SET NULL,
@@ -148,8 +148,129 @@ class LotteryDatabase:
                 );
                 """
             )
+            self._migrate_legacy_schema(conn)
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate_legacy_schema(conn: sqlite3.Connection) -> None:
+        """Migrate legacy phone/address/NOT-NULL screenshot columns cleanly."""
+        req_cols = {
+            row["name"]: row
+            for row in conn.execute("PRAGMA table_info(ticket_requests)").fetchall()
+        }
+        needs_req_migration = (
+            "base_in" not in req_cols
+            or "address" in req_cols
+            or "phone" in req_cols
+            or req_cols["screenshot_file_id"]["notnull"] == 1
+        )
+
+        ticket_cols = {
+            row["name"]: row
+            for row in conn.execute("PRAGMA table_info(tickets)").fetchall()
+        }
+        needs_ticket_migration = (
+            "base_in" not in ticket_cols
+            or "account_number" not in ticket_cols
+            or "telegram_username" not in ticket_cols
+            or "address" in ticket_cols
+            or "phone" in ticket_cols
+        )
+
+        if not needs_req_migration and not needs_ticket_migration:
+            return
+
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            if needs_req_migration:
+                base_expr = "base_in" if "base_in" in req_cols else "COALESCE(address, '')"
+                conn.execute(
+                    """
+                    CREATE TABLE ticket_requests_new (
+                        request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        lottery_id INTEGER NOT NULL REFERENCES lotteries(lottery_id) ON DELETE CASCADE,
+                        telegram_user_id INTEGER NOT NULL,
+                        telegram_username TEXT,
+                        requested_ticket_ids TEXT NOT NULL,
+                        full_name TEXT NOT NULL,
+                        base_in TEXT NOT NULL,
+                        account_number TEXT NOT NULL,
+                        screenshot_file_id TEXT,
+                        expected_amount REAL NOT NULL,
+                        status TEXT NOT NULL,
+                        reject_reason TEXT,
+                        created_at TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    f"""
+                    INSERT INTO ticket_requests_new (
+                        request_id, lottery_id, telegram_user_id, telegram_username,
+                        requested_ticket_ids, full_name, base_in, account_number,
+                        screenshot_file_id, expected_amount, status, reject_reason, created_at
+                    )
+                    SELECT
+                        request_id, lottery_id, telegram_user_id, telegram_username,
+                        requested_ticket_ids, full_name, {base_expr}, account_number,
+                        CASE WHEN status = 'APPROVED' THEN NULL ELSE screenshot_file_id END,
+                        expected_amount, status, reject_reason, created_at
+                    FROM ticket_requests;
+                    """
+                )
+                conn.execute("DROP TABLE ticket_requests;")
+                conn.execute("ALTER TABLE ticket_requests_new RENAME TO ticket_requests;")
+
+            if needs_ticket_migration:
+                t_base_expr = "base_in" if "base_in" in ticket_cols else (
+                    "address" if "address" in ticket_cols else "NULL"
+                )
+                t_acct_expr = "account_number" if "account_number" in ticket_cols else "NULL"
+                t_user_expr = "telegram_username" if "telegram_username" in ticket_cols else "NULL"
+                conn.execute(
+                    """
+                    CREATE TABLE tickets_new (
+                        lottery_id INTEGER NOT NULL REFERENCES lotteries(lottery_id) ON DELETE CASCADE,
+                        ticket_id INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        buyer_name TEXT,
+                        base_in TEXT,
+                        account_number TEXT,
+                        telegram_username TEXT,
+                        telegram_user_id INTEGER,
+                        booking_source TEXT,
+                        request_id INTEGER REFERENCES ticket_requests(request_id) ON DELETE SET NULL,
+                        locked_until TEXT,
+                        PRIMARY KEY (lottery_id, ticket_id)
+                    );
+                    """
+                )
+                conn.execute(
+                    f"""
+                    INSERT INTO tickets_new (
+                        lottery_id, ticket_id, status, buyer_name, base_in,
+                        account_number, telegram_username, telegram_user_id,
+                        booking_source, request_id, locked_until
+                    )
+                    SELECT
+                        lottery_id, ticket_id, status, buyer_name, {t_base_expr},
+                        {t_acct_expr}, {t_user_expr}, telegram_user_id,
+                        booking_source, request_id, locked_until
+                    FROM tickets;
+                    """
+                )
+                conn.execute("DROP TABLE tickets;")
+                conn.execute("ALTER TABLE tickets_new RENAME TO tickets;")
+
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
 
     @staticmethod
     def _row_to_lottery(row: sqlite3.Row) -> Lottery:
@@ -182,8 +303,9 @@ class LotteryDatabase:
             lottery_id=row["lottery_id"],
             status=TicketStatus(row["status"]),
             buyer_name=row["buyer_name"],
-            phone=row["phone"],
-            address=row["address"],
+            base_in=row["base_in"],
+            account_number=row["account_number"],
+            telegram_username=row["telegram_username"],
             telegram_user_id=row["telegram_user_id"],
             booking_source=BookingSource(row["booking_source"]) if row["booking_source"] else None,
             request_id=row["request_id"],
@@ -199,8 +321,7 @@ class LotteryDatabase:
             telegram_username=row["telegram_username"],
             requested_ticket_ids=json.loads(row["requested_ticket_ids"]),
             full_name=row["full_name"],
-            address=row["address"],
-            phone=row["phone"],
+            base_in=row["base_in"],
             account_number=row["account_number"],
             screenshot_file_id=row["screenshot_file_id"],
             expected_amount=row["expected_amount"],
@@ -585,8 +706,7 @@ class LotteryDatabase:
         telegram_username: str | None,
         ticket_ids: list[int],
         full_name: str,
-        address: str,
-        phone: str,
+        base_in: str,
         account_number: str,
         screenshot_file_id: str,
         now: datetime | None = None,
@@ -638,25 +758,27 @@ class LotteryDatabase:
                     + ", ".join(f"#{tid}" for tid in unavailable)
                 )
 
+            normalized_username = (
+                telegram_username.lstrip("@") if telegram_username else None
+            )
             expected_amount = round(float(lottery_row["ticket_price"]) * len(unique_ids), 2)
             cur = conn.execute(
                 """
                 INSERT INTO ticket_requests (
                     lottery_id, telegram_user_id, telegram_username,
-                    requested_ticket_ids, full_name, address, phone,
+                    requested_ticket_ids, full_name, base_in,
                     account_number, screenshot_file_id, expected_amount,
                     status, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     lottery_id,
                     telegram_user_id,
-                    telegram_username,
+                    normalized_username,
                     json.dumps(unique_ids),
                     full_name,
-                    address,
-                    phone,
+                    base_in,
                     account_number,
                     screenshot_file_id,
                     expected_amount,
@@ -753,8 +875,9 @@ class LotteryDatabase:
                 UPDATE tickets
                 SET status = ?,
                     buyer_name = ?,
-                    phone = ?,
-                    address = ?,
+                    base_in = ?,
+                    account_number = ?,
+                    telegram_username = ?,
                     telegram_user_id = ?,
                     booking_source = ?,
                     locked_until = NULL
@@ -763,8 +886,9 @@ class LotteryDatabase:
                 [
                     TicketStatus.SOLD.value,
                     req.full_name,
-                    req.phone,
-                    req.address,
+                    req.base_in,
+                    req.account_number,
+                    req.telegram_username,
                     req.telegram_user_id,
                     BookingSource.BOT.value,
                     req.lottery_id,
@@ -772,8 +896,9 @@ class LotteryDatabase:
                 ],
             )
 
+            # Payment screenshot is no longer needed once approved
             conn.execute(
-                "UPDATE ticket_requests SET status = ? WHERE request_id = ?",
+                "UPDATE ticket_requests SET status = ?, screenshot_file_id = NULL WHERE request_id = ?",
                 (RequestStatus.APPROVED.value, request_id),
             )
 
@@ -839,8 +964,9 @@ class LotteryDatabase:
         lottery_id: int,
         ticket_ids: list[int],
         buyer_name: str,
-        phone: str,
-        address: str,
+        base_in: str,
+        account_number: str | None = None,
+        telegram_username: str | None = None,
     ) -> tuple[list[Ticket], Lottery]:
         """Directly assign AVAILABLE tickets to an offline buyer (Admin only)."""
         unique_ids = sorted(set(ticket_ids))
@@ -879,13 +1005,17 @@ class LotteryDatabase:
                     + ", ".join(f"#{tid}" for tid in unavailable)
                 )
 
+            normalized_username = (
+                telegram_username.lstrip("@") if telegram_username else None
+            )
             conn.execute(
                 f"""
                 UPDATE tickets
                 SET status = ?,
                     buyer_name = ?,
-                    phone = ?,
-                    address = ?,
+                    base_in = ?,
+                    account_number = ?,
+                    telegram_username = ?,
                     telegram_user_id = NULL,
                     booking_source = ?,
                     request_id = NULL,
@@ -895,8 +1025,9 @@ class LotteryDatabase:
                 [
                     TicketStatus.SOLD.value,
                     buyer_name,
-                    phone,
-                    address,
+                    base_in,
+                    account_number,
+                    normalized_username,
                     BookingSource.ADMIN.value,
                     lottery_id,
                     *unique_ids,
@@ -1021,22 +1152,27 @@ class LotteryDatabase:
                 "status",
                 "winner_prize",
                 "buyer_name",
-                "phone",
-                "address",
-                "telegram_user_id",
+                "base_in",
+                "account_number",
+                "telegram_username",
                 "booking_source",
             ]
         )
         for t in tickets:
+            username_val = (
+                f"@{t['telegram_username'].lstrip('@')}"
+                if t["telegram_username"]
+                else ""
+            )
             writer.writerow(
                 [
                     t["ticket_id"],
                     t["status"],
                     winner_map.get(t["ticket_id"], ""),
                     t["buyer_name"] or "",
-                    t["phone"] or "",
-                    t["address"] or "",
-                    t["telegram_user_id"] or "",
+                    t["base_in"] or "",
+                    t["account_number"] or "",
+                    username_val,
                     t["booking_source"] or "",
                 ]
             )
@@ -1095,7 +1231,9 @@ class LotteryDatabase:
                         "description": p["description"],
                         "ticket_id": wtid,
                         "buyer_name": t_row["buyer_name"] if t_row else None,
-                        "phone": t_row["phone"] if t_row else None,
+                        "base_in": t_row["base_in"] if t_row else None,
+                        "account_number": t_row["account_number"] if t_row else None,
+                        "telegram_username": t_row["telegram_username"] if t_row else None,
                         "booking_source": t_row["booking_source"] if t_row else None,
                     }
                 )
@@ -1116,8 +1254,9 @@ class LotteryDatabase:
                 f"""
                 UPDATE tickets
                 SET buyer_name = NULL,
-                    phone = NULL,
-                    address = NULL,
+                    base_in = NULL,
+                    account_number = NULL,
+                    telegram_username = NULL,
                     telegram_user_id = NULL,
                     request_id = NULL,
                     locked_until = NULL
