@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -50,13 +51,13 @@ class LotteryDatabaseTests(unittest.TestCase):
             telegram_username="alice",
             ticket_ids=[1, 2],
             full_name="Alice Smith",
-            address="10 Oak Rd",
-            phone="+15551112222",
+            base_in="AASTU",
             account_number="ACC-101",
             screenshot_file_id="photo_1",
         )
         self.assertEqual(req.expected_amount, 20.0)
         self.assertEqual(req.status, RequestStatus.PENDING)
+        self.assertEqual(req.screenshot_file_id, "photo_1")
 
         # Second buyer cannot claim ticket #2 while PENDING_REVIEW
         with self.assertRaises(StateError):
@@ -66,8 +67,7 @@ class LotteryDatabaseTests(unittest.TestCase):
                 telegram_username="bob",
                 ticket_ids=[2, 3],
                 full_name="Bob Jones",
-                address="20 Pine Rd",
-                phone="+15553334444",
+                base_in="AAU",
                 account_number="ACC-102",
                 screenshot_file_id="photo_2",
             )
@@ -78,17 +78,20 @@ class LotteryDatabaseTests(unittest.TestCase):
                 lottery_id=lid,
                 ticket_ids=[1],
                 buyer_name="Offline User",
-                phone="+15550001111",
-                address="Offline St",
+                base_in="AASTU",
             )
 
         approved_req, lottery = self.db.approve_request(req.request_id)
         self.assertEqual(approved_req.status, RequestStatus.APPROVED)
+        self.assertIsNone(approved_req.screenshot_file_id)
         self.assertEqual(lottery.status, LotteryStatus.OPEN)
 
         tickets = {t.ticket_id: t for t in self.db.get_tickets(lid)}
         self.assertEqual(tickets[1].status, TicketStatus.SOLD)
         self.assertEqual(tickets[1].booking_source, BookingSource.BOT)
+        self.assertEqual(tickets[1].base_in, "AASTU")
+        self.assertEqual(tickets[1].account_number, "ACC-101")
+        self.assertEqual(tickets[1].telegram_username, "alice")
         self.assertEqual(tickets[2].status, TicketStatus.SOLD)
 
     def test_reject_releases_tickets_back_to_pool(self) -> None:
@@ -99,8 +102,7 @@ class LotteryDatabaseTests(unittest.TestCase):
             telegram_username="alice",
             ticket_ids=[3, 4],
             full_name="Alice Smith",
-            address="10 Oak Rd",
-            phone="+15551112222",
+            base_in="AASTU",
             account_number="ACC-101",
             screenshot_file_id="photo_1",
         )
@@ -122,8 +124,7 @@ class LotteryDatabaseTests(unittest.TestCase):
             telegram_username="alice",
             ticket_ids=[1],
             full_name="Alice Smith",
-            address="10 Oak Rd",
-            phone="+15551112222",
+            base_in="AASTU",
             account_number="ACC-101",
             screenshot_file_id="photo_1",
             now=t0,
@@ -151,8 +152,7 @@ class LotteryDatabaseTests(unittest.TestCase):
             telegram_username="winner_user",
             ticket_ids=[1],
             full_name="Winner One",
-            address="1 Winner Way",
-            phone="+15551110001",
+            base_in="AASTU",
             account_number="ACC-W1",
             screenshot_file_id="shot_w1",
         )
@@ -163,8 +163,9 @@ class LotteryDatabaseTests(unittest.TestCase):
             lottery_id=lid,
             ticket_ids=[2, 3],
             buyer_name="Non Winner Offline",
-            phone="+15559990000",
-            address="99 Secret Ave",
+            base_in="AAU",
+            account_number="CASH",
+            telegram_username="offline_buyer",
         )
         self.assertEqual(len(booked), 2)
         self.assertEqual(lottery.status, LotteryStatus.SOLD_OUT)
@@ -173,13 +174,14 @@ class LotteryDatabaseTests(unittest.TestCase):
         self.db.assign_prize_winner(lid, prizes[0].prize_id, 1)
         self.db.assign_prize_winner(lid, prizes[1].prize_id, 2)
 
-        # Snapshot CSV includes all sold buyers before purge
+        # Snapshot CSV includes username & base_in, NOT telegram_user_id
         csv_before = self.db.export_lottery_csv(lid)
         self.assertIn("Winner One", csv_before)
-        self.assertIn("Non Winner Offline", csv_before)
+        self.assertIn("AASTU", csv_before)
+        self.assertIn("@winner_user", csv_before)
+        self.assertNotIn("telegram_user_id", csv_before)
+        self.assertNotIn(",201,", csv_before)
 
-        # Purge non-winners (assign ticket #1 and #2 as winners, #3 is non-winner)
-        # Re-test specifically with #1 only winning so #2 & #3 are non-winners:
         lid2 = self._create_open_lottery(2)
         req2 = self.db.create_purchase_request(
             lottery_id=lid2,
@@ -187,19 +189,18 @@ class LotteryDatabaseTests(unittest.TestCase):
             telegram_username="champ",
             ticket_ids=[1],
             full_name="Champ Buyer",
-            address="7 Victory St",
-            phone="+15557770001",
+            base_in="AASTU",
             account_number="ACC-CHAMP",
             screenshot_file_id="shot_champ",
         )
-        # Cannot open lid2 while lid is SOLD_OUT? Actually lid is SOLD_OUT so lid2 CAN open!
         self.db.approve_request(req2.request_id)
         _, lot2 = self.db.manual_book_tickets(
             lottery_id=lid2,
             ticket_ids=[2],
             buyer_name="Loser Person",
-            phone="+15558880002",
-            address="42 Private Ln",
+            base_in="ASTU",
+            account_number="ACC-LOSER",
+            telegram_username="loser_user",
         )
         self.assertEqual(lot2.status, LotteryStatus.SOLD_OUT)
 
@@ -212,19 +213,107 @@ class LotteryDatabaseTests(unittest.TestCase):
         self.assertEqual(len(summary), 1)
         self.assertEqual(summary[0]["ticket_id"], 1)
         self.assertEqual(summary[0]["buyer_name"], "Champ Buyer")
+        self.assertEqual(summary[0]["base_in"], "AASTU")
+        self.assertEqual(summary[0]["telegram_username"], "champ")
 
         tickets_after = {t.ticket_id: t for t in self.db.get_tickets(lid2)}
         # Winner retained
         self.assertEqual(tickets_after[1].buyer_name, "Champ Buyer")
-        self.assertEqual(tickets_after[1].phone, "+15557770001")
+        self.assertEqual(tickets_after[1].base_in, "AASTU")
+        self.assertEqual(tickets_after[1].account_number, "ACC-CHAMP")
         # Non-winner PII purged
         self.assertIsNone(tickets_after[2].buyer_name)
-        self.assertIsNone(tickets_after[2].phone)
-        self.assertIsNone(tickets_after[2].address)
+        self.assertIsNone(tickets_after[2].base_in)
+        self.assertIsNone(tickets_after[2].account_number)
+        self.assertIsNone(tickets_after[2].telegram_username)
         self.assertIsNone(tickets_after[2].telegram_user_id)
         # Ticket requests deleted
         self.assertEqual(self.db.get_user_requests(lid2, 301), [])
         self.assertEqual(self.db.get_lottery(lid2).status, LotteryStatus.ARCHIVED)
+
+    def test_legacy_schema_migration_preserves_rows_and_clears_approved_screenshots(self) -> None:
+        legacy_path = Path(self.tmpdir.name) / "legacy.db"
+        conn = sqlite3.connect(legacy_path)
+        conn.executescript(
+            """
+            CREATE TABLE bot_users (
+                telegram_user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                joined_at TEXT NOT NULL
+            );
+            CREATE TABLE lotteries (
+                lottery_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                banner_file_id TEXT,
+                total_tickets INTEGER NOT NULL,
+                ticket_price REAL NOT NULL,
+                payment_account TEXT NOT NULL,
+                announcement TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE prize_tiers (
+                prize_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lottery_id INTEGER NOT NULL,
+                rank TEXT NOT NULL,
+                description TEXT NOT NULL,
+                winning_ticket_id INTEGER
+            );
+            CREATE TABLE ticket_requests (
+                request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lottery_id INTEGER NOT NULL,
+                telegram_user_id INTEGER NOT NULL,
+                telegram_username TEXT,
+                requested_ticket_ids TEXT NOT NULL,
+                full_name TEXT NOT NULL,
+                address TEXT NOT NULL,
+                phone TEXT NOT NULL,
+                account_number TEXT NOT NULL,
+                screenshot_file_id TEXT NOT NULL,
+                expected_amount REAL NOT NULL,
+                status TEXT NOT NULL,
+                reject_reason TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE tickets (
+                lottery_id INTEGER NOT NULL,
+                ticket_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                buyer_name TEXT,
+                phone TEXT,
+                address TEXT,
+                telegram_user_id INTEGER,
+                booking_source TEXT,
+                request_id INTEGER,
+                locked_until TEXT,
+                PRIMARY KEY (lottery_id, ticket_id)
+            );
+            CREATE TABLE audit_summaries (
+                lottery_id INTEGER PRIMARY KEY,
+                total_sold INTEGER NOT NULL,
+                draw_date TEXT NOT NULL,
+                winner_summary_json TEXT NOT NULL,
+                purged_at TEXT NOT NULL
+            );
+            INSERT INTO lotteries VALUES (1, 'Legacy Draw', NULL, 2, 50.0, 'CBE', 'Hi', 'OPEN', '2026-01-01');
+            INSERT INTO ticket_requests VALUES (1, 1, 777, 'legacy_user', '[1]', 'Abebe', 'AASTU', '+251911', 'CBE-1', 'old_shot', 50.0, 'APPROVED', NULL, '2026-01-01');
+            INSERT INTO tickets VALUES (1, 1, 'SOLD', 'Abebe', '+251911', 'AASTU', 777, 'BOT', 1, NULL);
+            INSERT INTO tickets VALUES (1, 2, 'AVAILABLE', NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = LotteryDatabase(legacy_path)
+        req = migrated.get_request(1)
+        self.assertIsNotNone(req)
+        self.assertEqual(req.base_in, "AASTU")
+        self.assertIsNone(req.screenshot_file_id)
+
+        tickets = {t.ticket_id: t for t in migrated.get_tickets(1)}
+        self.assertEqual(tickets[1].base_in, "AASTU")
+        self.assertEqual(tickets[1].buyer_name, "Abebe")
 
 
 if __name__ == "__main__":
