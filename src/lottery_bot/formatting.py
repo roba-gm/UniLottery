@@ -50,16 +50,17 @@ def format_request_for_admin(
 ) -> str:
     """Build the admin review caption/message for a purchase request."""
     tickets_str = ", ".join(f"#{tid}" for tid in req.requested_ticket_ids)
-    username_str = f"@{req.telegram_username}" if req.telegram_username else "N/A"
+    username_str = (
+        f"@{req.telegram_username.lstrip('@')}" if req.telegram_username else "N/A"
+    )
     total_str = format_money(req.expected_amount, currency)
     return (
         f"🧾 Purchase Request #{req.request_id}\n"
         f"Lottery: {lottery.title} (#{lottery.lottery_id})\n"
         f"Tickets ({len(req.requested_ticket_ids)}): {tickets_str}\n"
         f"Expected Total: {total_str}\n\n"
-        f"👤 Buyer: {req.full_name}\n"
-        f"📱 Phone: {req.phone}\n"
-        f"🏠 Address: {req.address}\n"
-        f"🏦 Sender Account: {req.account_number}\n"
-        f"🆔 Telegram: {req.telegram_user_id} ({username_str})"
+        f"👤 Name: {req.full_name}\n"
+        f"🏫 Base in: {req.base_in}\n"
+        f"🏦 Payment Account: {req.account_number}\n"
+        f"✈️ Telegram: {username_str}"
     )
