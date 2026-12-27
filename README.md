@@ -61,3 +61,18 @@ telegram-lottery-bot/
 ```powershell
 pytest
 ```
+
+## Deployment (Railway)
+
+The repository includes `Dockerfile`, `.dockerignore`, and `railway.toml` for deploying as a 24/7 Telegram polling worker on Railway with persistent SQLite storage:
+
+1. Create a **New Project** on [Railway](https://railway.app/) and connect `roba-gm/UniLottery` (`main` branch).
+2. Add a **Volume** to the service and set its **Mount Path** to `/app/data` (so `lottery.db` persists across redeploys).
+3. In the service **Variables** tab, configure:
+   - `TELEGRAM_BOT_TOKEN`: your BotFather token
+   - `ADMIN_USER_ID`: your numeric Telegram user ID
+   - `DATABASE_PATH`: `/app/data/lottery.db`
+   - `CURRENCY_SYMBOL`: `ETB` (or your currency symbol)
+   - `PENDING_LOCK_MINUTES`: `60`
+   - `LOG_LEVEL`: `INFO`
+4. Keep **Public Networking / Domain** disabled (this bot uses Telegram long polling, not an HTTP server).
